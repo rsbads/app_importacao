@@ -100,6 +100,8 @@ def process_tab(
         deal_fields: dict = {
             "TITLE": deal_title,
             "CATEGORY_ID": 0,
+            "ASSIGNED_BY_ID": 125,
+            "SOURCE_ID": "UC_HNRV8S",
             "CONTACT_ID": contact_id,
         }
 
