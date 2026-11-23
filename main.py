@@ -1,0 +1,176 @@
+import argparse
+import os
+import sys
+
+from bitrix_client import BitrixClient
+from config import (
+    BITRIX_WEBHOOK_URL,
+    DEFAULT_TAB,
+    GOOGLE_SHEET_ID,
+    IGNORED_TABS,
+)
+from phone_utils import format_bitrix_phone, phone_search_variants
+from sheets_client import SheetsClient
+
+
+def inspect_bitrix(bitrix: BitrixClient) -> None:
+    """Print Bitrix24 pipelines and custom deal fields."""
+    print("=== Funis (Pipelines) no Bitrix24 ===")
+    for cat in bitrix.get_categories():
+        print(f"  ID: {cat.get('id')} | Nome: {cat.get('name')}")
+
+    print("\n=== Campos personalizados de Negócio (UF_CRM_*) ===")
+    fields = bitrix.get_deal_fields()
+    for key, meta in fields.items():
+        if key.startswith("UF_CRM_"):
+            label = meta.get("formLabel") or meta.get("listLabel") or meta.get("title") or ""
+            print(f"  {key} -> {label} ({meta.get('type')})")
+
+
+def inspect_sheets(sheets: SheetsClient) -> None:
+    """Print Google Sheets tabs (excluding META) and their column headers."""
+    tabs = sheets.list_tab_names(IGNORED_TABS)
+    print("=== Abas encontradas (excluindo META) ===")
+    for tab in tabs:
+        rows = sheets.get_tab_records(tab)
+        headers = list(rows[0].keys()) if rows else []
+        print(f"  - {tab} ({len(rows)} linhas) | Colunas: {headers}")
+
+
+def extract_field(row: dict, candidates: list[str]) -> str:
+    """Return the first non-empty value matching any candidate column name (case-insensitive)."""
+    lowered = {str(k).strip().lower(): v for k, v in row.items()}
+    for name in candidates:
+        val = lowered.get(name.lower())
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def process_tab(
+    tab_name: str,
+    sheets: SheetsClient,
+    bitrix: BitrixClient,
+    dry_run: bool = False,
+) -> tuple[int, int, int]:
+    """Process a single sheet tab and return (created, skipped_duplicate, skipped_invalid)."""
+    rows = sheets.get_tab_records(tab_name)
+    created = 0
+    skipped_dup = 0
+    skipped_invalid = 0
+
+    print(f"\nProcessando aba: {tab_name} ({len(rows)} linhas)")
+    for idx, row in enumerate(rows, start=2):
+        raw_phone = extract_field(
+            row,
+            ["whatsapp_number", "número_do_whatsapp", "whatsapp", "telefone", "celular", "phone", "fone"],
+        )
+        name = (
+            extract_field(row, ["full_name", "nome_completo", "nome", "name", "cliente", "lead"])
+            or "Lead Planilha"
+        )
+        email = extract_field(row, ["email", "e-mail"])
+
+        variants = phone_search_variants(raw_phone)
+        if not variants:
+            skipped_invalid += 1
+            continue
+
+        contact = bitrix.find_contact_by_phone(variants)
+        matched_by = f"WhatsApp {raw_phone}"
+        if not contact and email:
+            contact = bitrix.find_contact_by_email(email)
+            matched_by = f"E-mail {email}"
+
+        if contact:
+            existing_deals = bitrix.find_deals_by_contact(contact["ID"])
+            if existing_deals:
+                skipped_dup += 1
+                print(f"  [Linha {idx}] Duplicado ({matched_by} já tem negócio ID {existing_deals[0]['ID']})")
+                continue
+
+        formatted_phone = format_bitrix_phone(raw_phone)
+        deal_title = f"{name} - {tab_name}"
+        if dry_run:
+            print(f"  [Linha {idx}] [DRY-RUN] Criaria negócio: '{deal_title}' | WhatsApp: {formatted_phone}")
+            created += 1
+            continue
+
+        contact_id = int(contact["ID"]) if contact else bitrix.create_contact(name, formatted_phone, email or None)
+        deal_fields: dict = {
+            "TITLE": deal_title,
+            "CATEGORY_ID": 0,
+            "CONTACT_ID": contact_id,
+        }
+
+        meta_id = extract_field(row, ["id"])
+        ad_id = extract_field(row, ["ad_id"])
+        ad_name = extract_field(row, ["ad_name"])
+        platform = extract_field(row, ["platform"])
+        if meta_id:
+            deal_fields["UF_CRM_META_LEAD_ID"] = meta_id
+        if ad_id:
+            deal_fields["UF_CRM_AD_SRC_ID"] = ad_id
+        if ad_name:
+            deal_fields["UF_CRM_AD_TITLE"] = ad_name
+        if platform:
+            deal_fields["UF_CRM_AD_SRC_APP"] = platform
+
+        comments_lines = [
+            f"{k}: {v}"
+            for k, v in row.items()
+            if v is not None and str(v).strip() != ""
+        ]
+        if comments_lines:
+            deal_fields["COMMENTS"] = "\n".join(comments_lines)
+
+        deal_id = bitrix.create_deal(deal_fields)
+        created += 1
+        print(f"  [Linha {idx}] Criado negócio ID {deal_id} para {name} ({formatted_phone})")
+
+    return created, skipped_dup, skipped_invalid
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Importador Google Sheets -> Bitrix24")
+    parser.add_argument("--all", action="store_true", help="Ler todas as abas (exceto META) para carga inicial")
+    parser.add_argument("--dry-run", action="store_true", help="Simular sem criar registros no Bitrix24")
+    parser.add_argument("--inspect-bitrix", action="store_true", help="Listar funis e campos personalizados do Bitrix24")
+    parser.add_argument("--inspect-sheets", action="store_true", help="Listar abas e colunas da planilha")
+    args = parser.parse_args()
+
+    if not BITRIX_WEBHOOK_URL or BITRIX_WEBHOOK_URL == "/":
+        print("Erro: BITRIX_WEBHOOK_URL não configurado no .env")
+        return 1
+
+    bitrix = BitrixClient(BITRIX_WEBHOOK_URL)
+
+    if args.inspect_bitrix:
+        inspect_bitrix(bitrix)
+        return 0
+
+    sheets = SheetsClient(GOOGLE_SHEET_ID)
+
+    if args.inspect_sheets:
+        inspect_sheets(sheets)
+        return 0
+
+    tabs = sheets.list_tab_names(IGNORED_TABS) if args.all else [DEFAULT_TAB]
+    total_created = 0
+    total_dup = 0
+    total_invalid = 0
+
+    for tab in tabs:
+        c, d, i = process_tab(tab, sheets, bitrix, dry_run=args.dry_run)
+        total_created += c
+        total_dup += d
+        total_invalid += i
+
+    print(
+        f"\nResumo: {total_created} criados | {total_dup} duplicados ignorados | {total_invalid} sem WhatsApp válido"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
