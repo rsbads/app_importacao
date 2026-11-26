@@ -94,11 +94,18 @@ class BitrixClient:
                 return result
         return []
 
-    def create_contact(self, name: str, phone: str, email: str | None = None) -> int:
+    def create_contact(
+        self,
+        name: str,
+        phone: str,
+        email: str | None = None,
+        assigned_by_id: int = 125,
+    ) -> int:
         """Create a new contact and return its ID."""
         fields: dict[str, Any] = {
             "NAME": name or "Lead",
             "PHONE": [{"VALUE": phone, "VALUE_TYPE": "WORK"}],
+            "ASSIGNED_BY_ID": assigned_by_id,
         }
         if email:
             fields["EMAIL"] = [{"VALUE": email, "VALUE_TYPE": "WORK"}]
