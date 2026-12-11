@@ -50,6 +50,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Simular sem criar registros no Bitrix24")
     parser.add_argument("--limit", type=int, default=20, help="Máximo de cards criados por execução (padrão: 20, 0 = sem limite)")
     parser.add_argument("--since", type=str, default="2026-11-01", help="Data mínima YYYY-MM-DD (padrão: 2026-11-01)")
+    parser.add_argument("--start-row", type=int, default=1, help="Linha inicial da aba (padrão: 1)")
     args = parser.parse_args()
 
     bitrix = BitrixClient(BITRIX_WEBHOOK_URL)
@@ -58,6 +59,8 @@ def main() -> int:
     total_created = 0
     total_dup = 0
     total_invalid = 0
+    seen_phones: set[str] = set()
+    seen_emails: set[str] = set()
 
     for tab_name in LEGACY_TABS:
         if tab_name not in sheets.workbook.sheetnames:
@@ -66,7 +69,7 @@ def main() -> int:
 
         ws = sheets.workbook[tab_name]
         rows = list(ws.iter_rows(values_only=True))
-        print(f"\nProcessando aba legada: {tab_name} ({len(rows)} linhas)")
+        print(f"\nProcessando aba legada: {tab_name} ({len(rows)} linhas, a partir da linha {args.start_row})")
 
         for idx, row in enumerate(rows, start=1):
             if args.limit and total_created >= args.limit:
@@ -78,11 +81,31 @@ def main() -> int:
                 continue
 
             name, raw_phone, email, date_str, raw_dict = extract_from_raw_row(row)
+            email_norm = email.strip().lower()
+            variants = phone_search_variants(raw_phone)
+            formatted_phone = format_bitrix_phone(raw_phone) if variants else ""
+
+            is_in_sheet_dup = (
+                (formatted_phone and formatted_phone in seen_phones)
+                or (email_norm and email_norm in seen_emails)
+            )
+            if formatted_phone:
+                seen_phones.add(formatted_phone)
+            if email_norm:
+                seen_emails.add(email_norm)
+
+            if idx < args.start_row:
+                continue
+
             if args.since and date_str and date_str < args.since:
                 continue
-            variants = phone_search_variants(raw_phone)
             if not variants:
                 total_invalid += 1
+                continue
+
+            if is_in_sheet_dup:
+                total_dup += 1
+                print(f"  [Linha {idx}] Duplicado na própria planilha ({formatted_phone or email_norm}) — ignorado")
                 continue
 
             contact = bitrix.find_contact_by_phone(variants)

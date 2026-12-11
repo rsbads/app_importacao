@@ -52,6 +52,7 @@ def process_tab(
     sheets: SheetsClient,
     bitrix: BitrixClient,
     dry_run: bool = False,
+    start_row: int = 2,
 ) -> tuple[int, int, int]:
     """Process a single sheet tab and return (created, skipped_duplicate, skipped_invalid)."""
     rows = sheets.get_tab_records(tab_name)
@@ -59,7 +60,11 @@ def process_tab(
     skipped_dup = 0
     skipped_invalid = 0
 
-    print(f"\nProcessando aba: {tab_name} ({len(rows)} linhas)")
+    seen_phones: set[str] = set()
+    seen_emails: set[str] = set()
+    seen_lead_ids: set[str] = set()
+
+    print(f"\nProcessando aba: {tab_name} ({len(rows)} linhas, a partir da linha {start_row})")
     for idx, row in enumerate(rows, start=2):
         raw_phone = extract_field(
             row,
@@ -69,11 +74,35 @@ def process_tab(
             extract_field(row, ["full_name", "nome_completo", "nome", "name", "cliente", "lead"])
             or "Lead Planilha"
         )
-        email = extract_field(row, ["email", "e-mail"])
+        email = extract_field(row, ["email", "e-mail"]).lower()
+        meta_id = extract_field(row, ["id"])
 
         variants = phone_search_variants(raw_phone)
+        formatted_phone = format_bitrix_phone(raw_phone) if variants else ""
+
+        # Always record seen keys even for rows before start_row, to block later duplicates in-sheet
+        is_in_sheet_dup = (
+            (formatted_phone and formatted_phone in seen_phones)
+            or (email and email in seen_emails)
+            or (meta_id and meta_id in seen_lead_ids)
+        )
+        if formatted_phone:
+            seen_phones.add(formatted_phone)
+        if email:
+            seen_emails.add(email)
+        if meta_id:
+            seen_lead_ids.add(meta_id)
+
+        if idx < start_row:
+            continue
+
         if not variants:
             skipped_invalid += 1
+            continue
+
+        if is_in_sheet_dup:
+            skipped_dup += 1
+            print(f"  [Linha {idx}] Duplicado na própria planilha ({formatted_phone or email or meta_id}) — ignorado")
             continue
 
         contact = bitrix.find_contact_by_phone(variants)
@@ -89,7 +118,6 @@ def process_tab(
                 print(f"  [Linha {idx}] Duplicado ({matched_by} já tem negócio ID {existing_deals[0]['ID']})")
                 continue
 
-        formatted_phone = format_bitrix_phone(raw_phone)
         deal_title = f"{name} - {tab_name}"
         if dry_run:
             print(f"  [Linha {idx}] [DRY-RUN] Criaria negócio: '{deal_title}' | WhatsApp: {formatted_phone}")
@@ -105,7 +133,6 @@ def process_tab(
             "CONTACT_ID": contact_id,
         }
 
-        meta_id = extract_field(row, ["id"])
         ad_id = extract_field(row, ["ad_id"])
         ad_name = extract_field(row, ["ad_name"])
         platform = extract_field(row, ["platform"])
@@ -137,6 +164,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Importador Google Sheets -> Bitrix24")
     parser.add_argument("--all", action="store_true", help="Ler todas as abas (exceto META) para carga inicial")
     parser.add_argument("--dry-run", action="store_true", help="Simular sem criar registros no Bitrix24")
+    parser.add_argument("--start-row", type=int, default=2, help="Linha inicial da planilha (padrão: 2)")
     parser.add_argument("--inspect-bitrix", action="store_true", help="Listar funis e campos personalizados do Bitrix24")
     parser.add_argument("--inspect-sheets", action="store_true", help="Listar abas e colunas da planilha")
     args = parser.parse_args()
@@ -163,7 +191,7 @@ def main() -> int:
     total_invalid = 0
 
     for tab in tabs:
-        c, d, i = process_tab(tab, sheets, bitrix, dry_run=args.dry_run)
+        c, d, i = process_tab(tab, sheets, bitrix, dry_run=args.dry_run, start_row=args.start_row)
         total_created += c
         total_dup += d
         total_invalid += i
