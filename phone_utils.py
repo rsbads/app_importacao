@@ -27,15 +27,16 @@ def format_bitrix_phone(raw: str | None) -> str:
 
 
 def phone_search_variants(raw: str | None) -> list[str]:
-    """Generate phone variants (formatted and digits-only, with/without 55) for Bitrix24 lookup."""
+    """Generate phone variants (formatted, +digits, digits-only, without 55) for Bitrix24 lookup."""
     digits = normalize_phone(raw)
     if not digits:
         return []
     formatted = format_bitrix_phone(digits)
-    variants = [formatted]
+    variants = [formatted, f"+{digits}"]
     if digits not in variants:
         variants.append(digits)
     if digits.startswith("55") and len(digits) in (12, 13):
         local = digits[2:]
-        variants.append(local)
+        if local not in variants:
+            variants.append(local)
     return variants

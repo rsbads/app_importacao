@@ -43,8 +43,9 @@ class BitrixClient:
         """Return deal pipelines/categories."""
         return self.call("crm.category.list", {"entityTypeId": 2}).get("result", {}).get("categories", [])
 
-    def find_contact_by_phone(self, phone_variants: list[str]) -> dict[str, Any] | None:
-        """Find the first matching contact by any phone variant."""
+    def find_contacts_by_phone(self, phone_variants: list[str]) -> list[dict[str, Any]]:
+        """Find all matching contacts across all phone variants (deduplicated by ID)."""
+        found: dict[str, dict[str, Any]] = {}
         for phone in phone_variants:
             result = self.call(
                 "crm.contact.list",
@@ -53,22 +54,31 @@ class BitrixClient:
                     "select": ["ID", "NAME", "LAST_NAME", "PHONE"],
                 },
             ).get("result", [])
-            if result:
-                return result[0]
-        return None
+            for contact in result:
+                found[str(contact["ID"])] = contact
+        return list(found.values())
 
-    def find_contact_by_email(self, email: str) -> dict[str, Any] | None:
-        """Find the first matching contact by email."""
+    def find_contact_by_phone(self, phone_variants: list[str]) -> dict[str, Any] | None:
+        """Find the first matching contact by any phone variant."""
+        contacts = self.find_contacts_by_phone(phone_variants)
+        return contacts[0] if contacts else None
+
+    def find_contacts_by_email(self, email: str) -> list[dict[str, Any]]:
+        """Find all matching contacts by email."""
         if not email:
-            return None
-        result = self.call(
+            return []
+        return self.call(
             "crm.contact.list",
             {
                 "filter": {"EMAIL": email.strip().lower()},
                 "select": ["ID", "NAME", "LAST_NAME", "EMAIL"],
             },
         ).get("result", [])
-        return result[0] if result else None
+
+    def find_contact_by_email(self, email: str) -> dict[str, Any] | None:
+        """Find the first matching contact by email."""
+        contacts = self.find_contacts_by_email(email)
+        return contacts[0] if contacts else None
 
     def find_deals_by_contact(self, contact_id: str | int) -> list[dict[str, Any]]:
         """Return existing deals linked to a contact."""

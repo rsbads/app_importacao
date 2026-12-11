@@ -108,18 +108,30 @@ def main() -> int:
                 print(f"  [Linha {idx}] Duplicado na própria planilha ({formatted_phone or email_norm}) — ignorado")
                 continue
 
-            contact = bitrix.find_contact_by_phone(variants)
+            contacts = bitrix.find_contacts_by_phone(variants)
             matched_by = f"WhatsApp {raw_phone}"
-            if not contact and email:
-                contact = bitrix.find_contact_by_email(email)
-                matched_by = f"E-mail {email}"
+            if email_norm:
+                email_contacts = bitrix.find_contacts_by_email(email_norm)
+                existing_ids = {str(c["ID"]) for c in contacts}
+                for ec in email_contacts:
+                    if str(ec["ID"]) not in existing_ids:
+                        contacts.append(ec)
+                        if not existing_ids:
+                            matched_by = f"E-mail {email_norm}"
 
-            if contact:
-                existing_deals = bitrix.find_deals_by_contact(contact["ID"])
+            existing_deal_id = None
+            for c in contacts:
+                existing_deals = bitrix.find_deals_by_contact(c["ID"])
                 if existing_deals:
-                    total_dup += 1
-                    print(f"  [Linha {idx}] Duplicado ({matched_by} já tem negócio ID {existing_deals[0]['ID']})")
-                    continue
+                    existing_deal_id = existing_deals[0]["ID"]
+                    break
+
+            if existing_deal_id:
+                total_dup += 1
+                print(f"  [Linha {idx}] Duplicado ({matched_by} já tem negócio ID {existing_deal_id})")
+                continue
+
+            contact = contacts[0] if contacts else None
 
             formatted_phone = format_bitrix_phone(raw_phone)
             deal_title = f"{name} - {tab_name.strip()}"

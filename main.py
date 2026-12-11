@@ -1,6 +1,8 @@
 import argparse
+from contextlib import contextmanager
 import os
 import sys
+import tempfile
 
 from bitrix_client import BitrixClient
 from config import (
@@ -11,6 +13,36 @@ from config import (
 )
 from phone_utils import format_bitrix_phone, phone_search_variants
 from sheets_client import SheetsClient
+
+
+@contextmanager
+def single_instance_lock(lock_name: str = "app_importacao.lock"):
+    """Prevent concurrent executions using an OS-level non-blocking file lock."""
+    lock_path = os.path.join(tempfile.gettempdir(), lock_name)
+    lock_file = open(lock_path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_file.close()
+        raise RuntimeError("Outra instância do importador já está em execução. Encerrando.")
+    try:
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
 
 
 def inspect_bitrix(bitrix: BitrixClient) -> None:
@@ -105,18 +137,37 @@ def process_tab(
             print(f"  [Linha {idx}] Duplicado na própria planilha ({formatted_phone or email or meta_id}) — ignorado")
             continue
 
-        contact = bitrix.find_contact_by_phone(variants)
-        matched_by = f"WhatsApp {raw_phone}"
-        if not contact and email:
-            contact = bitrix.find_contact_by_email(email)
-            matched_by = f"E-mail {email}"
-
-        if contact:
-            existing_deals = bitrix.find_deals_by_contact(contact["ID"])
-            if existing_deals:
+        if meta_id:
+            existing_by_meta = bitrix.find_deals_by_field("UF_CRM_META_LEAD_ID", [meta_id])
+            if existing_by_meta:
                 skipped_dup += 1
-                print(f"  [Linha {idx}] Duplicado ({matched_by} já tem negócio ID {existing_deals[0]['ID']})")
+                print(f"  [Linha {idx}] Duplicado (Meta ID {meta_id} já tem negócio ID {existing_by_meta[0]['ID']})")
                 continue
+
+        contacts = bitrix.find_contacts_by_phone(variants)
+        matched_by = f"WhatsApp {raw_phone}"
+        if email:
+            email_contacts = bitrix.find_contacts_by_email(email)
+            existing_ids = {str(c["ID"]) for c in contacts}
+            for ec in email_contacts:
+                if str(ec["ID"]) not in existing_ids:
+                    contacts.append(ec)
+                    if not existing_ids:
+                        matched_by = f"E-mail {email}"
+
+        existing_deal_id = None
+        for c in contacts:
+            existing_deals = bitrix.find_deals_by_contact(c["ID"])
+            if existing_deals:
+                existing_deal_id = existing_deals[0]["ID"]
+                break
+
+        if existing_deal_id:
+            skipped_dup += 1
+            print(f"  [Linha {idx}] Duplicado ({matched_by} já tem negócio ID {existing_deal_id})")
+            continue
+
+        contact = contacts[0] if contacts else None
 
         deal_title = f"{name} - {tab_name}"
         if dry_run:
@@ -185,21 +236,26 @@ def main() -> int:
         inspect_sheets(sheets)
         return 0
 
-    tabs = sheets.list_tab_names(IGNORED_TABS) if args.all else [DEFAULT_TAB]
-    total_created = 0
-    total_dup = 0
-    total_invalid = 0
+    try:
+        with single_instance_lock():
+            tabs = sheets.list_tab_names(IGNORED_TABS) if args.all else [DEFAULT_TAB]
+            total_created = 0
+            total_dup = 0
+            total_invalid = 0
 
-    for tab in tabs:
-        c, d, i = process_tab(tab, sheets, bitrix, dry_run=args.dry_run, start_row=args.start_row)
-        total_created += c
-        total_dup += d
-        total_invalid += i
+            for tab in tabs:
+                c, d, i = process_tab(tab, sheets, bitrix, dry_run=args.dry_run, start_row=args.start_row)
+                total_created += c
+                total_dup += d
+                total_invalid += i
 
-    print(
-        f"\nResumo: {total_created} criados | {total_dup} duplicados ignorados | {total_invalid} sem WhatsApp válido"
-    )
-    return 0
+            print(
+                f"\nResumo: {total_created} criados | {total_dup} duplicados ignorados | {total_invalid} sem WhatsApp válido"
+            )
+            return 0
+    except RuntimeError as exc:
+        print(f"Aviso: {exc}")
+        return 0
 
 
 if __name__ == "__main__":
